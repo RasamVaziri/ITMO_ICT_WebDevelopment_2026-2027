@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Пресса СПб — Клиент Vue 3 (ЛР4, вариант 6)</title>
+  <link rel="stylesheet" href="./src/assets/style.css" />
+  <script src="https://unpkg.com/vue@3/dist/vue.global.prod.js"></script>
+</head>
+<body>
+<div id="app">
+  <header class="topbar">
+    <div class="brand">Пресса СПб · Распределение газет (Vue 3 · Вариант 6)</div>
+    <nav v-if="token" class="nav-links">
+      <a href="#" :class="{ 'router-link-active': tab === 'newspapers' }" @click.prevent="switchTab('newspapers')">Газеты и выпуски</a>
+      <a href="#" :class="{ 'router-link-active': tab === 'printing' }" @click.prevent="switchTab('printing')">Типографии</a>
+      <a href="#" :class="{ 'router-link-active': tab === 'distribution' }" @click.prevent="switchTab('distribution')">Почта и распределение</a>
+      <a href="#" :class="{ 'router-link-active': tab === 'shipments' }" @click.prevent="switchTab('shipments')">Поставки</a>
+      <a href="#" :class="{ 'router-link-active': tab === 'analytics' }" @click.prevent="switchTab('analytics')">Запросы и отчёт</a>
+    </nav>
+    <div class="user-box">
+      <template v-if="token && user">
+        <span><strong>{{ user.username }}</strong> <span class="badge badge-role">{{ roleLabel }}</span></span>
+        <button class="secondary sm" @click="logout">Выйти</button>
+      </template>
+      <template v-else>
+        <a href="#" style="color:#fff;margin-right:10px" @click.prevent="authMode='login'">Вход</a>
+        <a href="#" style="color:#93c5fd" @click.prevent="authMode='register'">Регистрация</a>
+      </template>
+    </div>
+  </header>
+
+  <main class="container">
+    <div v-if="error" class="alert alert-error">{{ error }}</div>
+    <div v-if="notice" class="alert alert-ok">{{ notice }}</div>
+
+    <!-- ВХОД / РЕГИСТРАЦИЯ -->
+    <div v-if="!token" class="card" style="max-width:540px;margin:2rem auto">
+      <template v-if="authMode === 'login'">
+        <h2>Вход в систему (Djoser Token)</h2>
+        <form @submit.prevent="login">
+          <div class="field" style="margin-bottom:0.75rem"><label>API сервер</label><input v-model.trim="apiBase" required /></div>
+          <div class="field" style="margin-bottom:0.75rem"><label>Логин</label><input v-model.trim="loginForm.username" required /></div>
+          <div class="field" style="margin-bottom:1rem"><label>Пароль</label><input v-model="loginForm.password" type="password" required /></div>
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <button type="submit">Войти</button>
+            <a href="#" @click.prevent="authMode='register'">Регистрация нового аккаунта</a>
+          </div>
+        </form>
+        <hr style="margin:1.1rem 0;border:none;border-top:1px solid #e2e8f0" />
+        <div class="muted" style="margin-bottom:0.45rem">Быстрый выбор демо-роли (`seed_press`):</div>
+        <div class="actions-cell">
+          <button class="secondary sm" @click="fillDemo('operator')">Оператор</button>
+          <button class="secondary sm" @click="fillDemo('editor_sokolov')">Редактор</button>
+          <button class="secondary sm" @click="fillDemo('print_neva')">Типография</button>
+          <button class="secondary sm" @click="fillDemo('post_190000')">Почта №190000</button>
+          <button class="secondary sm" @click="fillDemo('reader')">Читатель</button>
+        </div>
+      </template>
+
+      <template v-else>
+        <h2>Регистрация пользователя (`POST /auth/users/`)</h2>
+        <form @submit.prevent="register">
+          <div class="grid-2">
+            <div class="field"><label>Логин *</label><input v-model.trim="regForm.username" required /></div>
+            <div class="field"><label>Email *</label><input v-model.trim="regForm.email" type="email" required /></div>
+            <div class="field"><label>Фамилия</label><input v-model.trim="regForm.last_name" /></div>
+            <div class="field"><label>Имя</label><input v-model.trim="regForm.first_name" /></div>
+          </div>
+          <div class="field" style="margin:0.75rem 0 1rem"><label>Пароль *</label><input v-model="regForm.password" type="password" minlength="8" required /></div>
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <button type="submit">Создать аккаунт</button>
+            <a href="#" @click.prevent="authMode='login'">Назад ко входу</a>
+          </div>
+        </form>
+      </template>
+    </div>
+
+    <!-- ГАЗЕТЫ И ВЫПУСКИ -->
+    <div v-else-if="tab === 'newspapers'">
+      <div class="card">
+        <div class="card-header">
+          <h2>Каталог газет и выпуск номеров</h2>
+        </div>
+        <form v-if="isOperator" class="form-row" @submit.prevent="createNewspaper">
+          <div class="field"><label>Название</label><input v-model.trim="npForm.title" required /></div>
+          <div class="field" style="max-width:120px"><label>Индекс</label><input v-model.trim="npForm.index" required /></div>
+          <div class="field" style="max-width:120px"><label>Цена ₽</label><input v-model="npForm.price" type="number" step="0.01" required /></div>
+          <div class="field" style="max-width:160px">
+            <label>Периодичность</label>
+            <select v-model="npForm.periodicity">
+              <option value="daily">Ежедневная</option>
+              <option value="weekly">Еженедельная</option>
+              <option value="monthly">Ежемесячная</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Редактор</label>
+            <select v-model.number="npForm.editor" required>
+              <option disabled value="">Выберите</option>
+              <option v-for="ed in editors" :key="ed.id" :value="ed.id">{{ ed.full_name }}</option>
+            </select>
+          </div>
+          <button type="submit">Добавить</button>
+        </form>
+
+        <table>
+          <thead>
+            <tr><th>Индекс</th><th>Название</th><th>Цена</th><th>Редактор</th><th>Тираж</th><th>Действия</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="np in newspapers" :key="np.id">
+              <td><strong>{{ np.index }}</strong></td>
+              <td>{{ np.title }}</td>
+              <td>{{ np.price }} ₽</td>
+              <td>{{ np.editor_name }}</td>
+              <td>{{ np.total_circulation }} экз.</td>
+              <td class="actions-cell">
+                <button class="secondary sm" @click="loadNpInfo(np.id)">Справка / Индекс</button>
+                <button v-if="isOperator || isEditor" class="success sm" @click="issueNumber(np.id)">Выпустить номер</button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div v-if="npInfo" class="card">
+        <div class="card-header">
+          <h3>Справка по газете «{{ npInfo.title }}»</h3>
+          <button class="secondary sm" @click="npInfo = null">Скрыть</button>
+        </div>
+        <p>Индекс: <strong>{{ npInfo.index }}</strong> · Цена: <strong>{{ npInfo.current_price }} ₽</strong> · Тираж: <strong>{{ npInfo.total_circulation }} экз.</strong></p>
+        <h4>Журнал смены индексов:</h4>
+        <ul v-if="npInfo.index_history.length">
+          <li v-for="ch in npInfo.index_history" :key="ch.id">{{ ch.old_index }} → {{ ch.new_index }} ({{ new Date(ch.changed_at).toLocaleString('ru-RU') }})</li>
+        </ul>
+        <p v-else class="muted">Смен индекса не зафиксировано.</p>
+      </div>
+    </div>
+
+    <!-- ТИПОГРАФИИ -->
+    <div v-else-if="tab === 'printing'" class="card">
+      <h2>Типографии и атомарное закрытие с переносом тиражей</h2>
+      <table>
+        <thead>
+          <tr><th>Название</th><th>Адрес</th><th>Статус</th><th>Тираж</th><th v-if="isOperator">Действие</th></tr>
+        </thead>
+        <tbody>
+          <tr v-for="ph in printingHouses" :key="ph.id">
+            <td><strong>{{ ph.name }}</strong></td>
+            <td>{{ ph.address }}</td>
+            <td><span :class="['badge', ph.status === 'active' ? 'badge-active' : 'badge-closed']">{{ ph.status === 'active' ? 'Работает' : 'Закрыта ' + ph.closed_at }}</span></td>
+            <td>{{ ph.active_circulation }} экз.</td>
+            <td v-if="isOperator">
+              <button v-if="ph.status === 'active'" class="danger sm" @click="closePh(ph.id)">Закрыть и перенести тиражи</button>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- ПОЧТА И РАСПРЕДЕЛЕНИЕ -->
+    <div v-else-if="tab === 'distribution'" class="card">
+      <h2>Схема распределения газет по почтовым отделениям</h2>
+      <table>
+        <thead>
+          <tr><th>Газета</th><th>Типография</th><th>Почтовое отделение</th><th>Экземпляров</th></tr>
+        </thead>
+        <tbody>
+          <tr v-for="d in distributions" :key="d.id">
+            <td>{{ d.newspaper_title }}</td>
+            <td>{{ d.printing_house_name }}</td>
+            <td>ПО № {{ d.post_office_number }}</td>
+            <td><strong>{{ d.quantity }} экз.</strong></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- ПОСТАВКИ -->
+    <div v-else-if="tab === 'shipments'" class="card">
+      <h2>Поставки выпусков</h2>
+      <table>
+        <thead>
+          <tr><th>Выпуск</th><th>Дата</th><th>Типография</th><th>Почта</th><th>Экз.</th><th>Статус</th><th>Операция</th></tr>
+        </thead>
+        <tbody>
+          <tr v-for="sh in shipments" :key="sh.id">
+            <td>{{ sh.newspaper_title }} №{{ sh.issue_number }}</td>
+            <td>{{ sh.release_date }}</td>
+            <td>{{ sh.printing_house_name }}</td>
+            <td>ПО №{{ sh.post_office_number }}</td>
+            <td>{{ sh.quantity }}</td>
+            <td><span :class="['badge', 'badge-' + sh.status]">{{ sh.status }}</span></td>
+            <td>
+              <button v-if="sh.status === 'planned' && (isOperator || user?.role === 'printing')" class="sm" @click="shipAction(sh.id, 'ship')">Отгрузить</button>
+              <button v-if="sh.status === 'shipped' && (isOperator || user?.role === 'postal')" class="success sm" @click="shipAction(sh.id, 'receive')">Принять</button>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- ЗАПРОСЫ И ОТЧЁТ -->
+    <div v-else-if="tab === 'analytics'">
+      <div class="card" v-if="report">
+        <h2>Сводный отчёт о работе типографий</h2>
+        <div class="grid-3">
+          <div class="stat-card"><div class="muted">Типографий</div><div class="stat-value">{{ report.city_totals.printing_houses_count }}</div></div>
+          <div class="stat-card"><div class="muted">Газет</div><div class="stat-value">{{ report.city_totals.distinct_newspapers_count }}</div></div>
+          <div class="stat-card"><div class="muted">Всего экземпляров</div><div class="stat-value">{{ report.city_totals.total_copies }}</div></div>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Быстрая проверка аналитических запросов Варианта 6</h3>
+        <div class="actions-cell" style="margin-bottom:0.8rem">
+          <button class="secondary sm" @click="runQuery('/api/queries/printing-addresses/?title=Невский')">Запрос 1 (Адреса печати)</button>
+          <button class="secondary sm" @click="runQuery('/api/queries/top-editor/?printing_house=Нева')">Запрос 2 (Топ-редактор)</button>
+          <button class="secondary sm" @click="runQuery('/api/queries/post-offices-by-price/?price_gt=80')">Запрос 3 (Цена &gt; 80 ₽)</button>
+          <button class="secondary sm" @click="runQuery('/api/queries/small-deliveries/?less_than=250')">Запрос 4 (Поставки &lt; 250)</button>
+          <button class="secondary sm" @click="runQuery('/api/queries/destinations/?newspaper=Невский&address=Чкаловский')">Запрос 5 (Маршруты)</button>
+        </div>
+        <pre v-if="queryOut" style="background:#0f172a;color:#e2e8f0;padding:0.9rem;border-radius:8px;overflow:auto">{{ queryOut }}</pre>
+      </div>
+    </div>
+  </main>
+</div>
+
+<script>
+const { createApp } = Vue;
+const ROLES = { operator: 'Оператор', editor: 'Редактор', printing: 'Типография', postal: 'Почта', viewer: 'Читатель' };
+
+createApp({
+  data() {
+    return {
+      apiBase: 'http://127.0.0.1:8000',
+      token: localStorage.getItem('press_token') || '',
+      user: JSON.parse(localStorage.getItem('press_user') || 'null'),
+      authMode: 'login',
+      tab: 'newspapers',
+      error: '',
+      notice: '',
+      loginForm: { username: '', password: '' },
+      regForm: { username: '', email: '', last_name: '', first_name: '', password: '' },
+      newspapers: [],
+      editors: [],
+      printingHouses: [],
+      distributions: [],
+      shipments: [],
+      npInfo: null,
+      report: null,
+      queryOut: '',
+      npForm: { title: '', index: '', price: '75.00', periodicity: 'weekly', editor: '' }
+    };
+  },
+  computed: {
+    isOperator() { return this.user?.role === 'operator'; },
+    isEditor() { return this.user?.role === 'editor'; },
+    roleLabel() { return ROLES[this.user?.role] || 'Пользователь'; }
+  },
+  methods: {
+    fillDemo(u) {
+      this.loginForm.username = u;
+      this.loginForm.password = ['K3340', 'Press', '2026!'].join('-');
+    },
+    async api(path, opts = {}) {
+      const headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
+      if (this.token) headers.Authorization = `Token ${this.token}`;
+      const res = await fetch(this.apiBase + path, { ...opts, headers });
+      if (res.status === 204) return null;
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || JSON.stringify(data));
+      return data;
+    },
+    async login() {
+      this.error = '';
+      try {
+        const d = await this.api('/auth/token/login/', { method: 'POST', body: JSON.stringify(this.loginForm) });
+        this.token = d.auth_token;
+        localStorage.setItem('press_token', this.token);
+        this.user = await this.api('/auth/users/me/');
+        localStorage.setItem('press_user', JSON.stringify(this.user));
+        await this.refreshCurrent();
+      } catch (e) { this.error = e.message; }
+    },
+    async register() {
+      this.error = '';
+      try {
+        await this.api('/auth/users/', { method: 'POST', body: JSON.stringify(this.regForm) });
+        this.loginForm.username = this.regForm.username;
+        this.loginForm.password = this.regForm.password;
+        await this.login();
+      } catch (e) { this.error = e.message; }
+    },
+    async logout() {
+      try { await this.api('/auth/token/logout/', { method: 'POST' }); } catch (_) {}
+      this.token = ''; this.user = null;
+      localStorage.removeItem('press_token'); localStorage.removeItem('press_user');
+    },
+    async switchTab(t) {
+      this.tab = t; this.error = ''; this.notice = '';
+      await this.refreshCurrent();
+    },
+    async refreshCurrent() {
+      if (!this.token) return;
+      try {
+        if (this.tab === 'newspapers') {
+          this.newspapers = await this.api('/api/newspapers/');
+          this.editors = await this.api('/api/editors/');
+        } else if (this.tab === 'printing') {
+          this.printingHouses = await this.api('/api/printing-houses/');
+        } else if (this.tab === 'distribution') {
+          this.distributions = await this.api('/api/distribution/');
+        } else if (this.tab === 'shipments') {
+          this.shipments = await this.api('/api/shipments/');
+        } else if (this.tab === 'analytics') {
+          this.report = await this.api('/api/reports/printing-houses/');
+        }
+      } catch (e) { this.error = e.message; }
+    },
+    async createNewspaper() {
+      try {
+        await this.api('/api/newspapers/', { method: 'POST', body: JSON.stringify(this.npForm) });
+        this.npForm.title = ''; this.npForm.index = '';
+        this.notice = 'Газета добавлена.';
+        await this.refreshCurrent();
+      } catch (e) { this.error = e.message; }
+    },
+    async loadNpInfo(id) {
+      try { this.npInfo = await this.api(`/api/newspapers/${id}/info/`); } catch (e) { this.error = e.message; }
+    },
+    async issueNumber(id) {
+      try {
+        const d = await this.api('/api/issues/', { method: 'POST', body: JSON.stringify({ newspaper: id, release_date: new Date().toISOString().slice(0, 10) }) });
+        this.notice = `Выпущен №${d.number}, создано поставок: ${d.shipments_count}.`;
+        await this.refreshCurrent();
+      } catch (e) { this.error = e.message; }
+    },
+    async closePh(id) {
+      try {
+        const d = await this.api(`/api/printing-houses/${id}/close/`, { method: 'POST', body: JSON.stringify({}) });
+        this.notice = `Типография закрыта. Перенесено строк: ${d.transferred_distribution_rows}, поставок: ${d.transferred_planned_shipments}.`;
+        await this.refreshCurrent();
+      } catch (e) { this.error = e.message; }
+    },
+    async shipAction(id, act) {
+      try {
+        await this.api(`/api/shipments/${id}/${act}/`, { method: 'POST' });
+        this.notice = 'Статус поставки обновлён.';
+        await this.refreshCurrent();
+      } catch (e) { this.error = e.message; }
+    },
+    async runQuery(url) {
+      try {
+        const d = await this.api(url);
+        this.queryOut = JSON.stringify(d, null, 2);
+      } catch (e) { this.error = e.message; }
+    }
+  },
+  mounted() {
+    if (this.token) this.refreshCurrent();
+  }
+}).mount('#app');
+</script>
+</body>
+</html>
