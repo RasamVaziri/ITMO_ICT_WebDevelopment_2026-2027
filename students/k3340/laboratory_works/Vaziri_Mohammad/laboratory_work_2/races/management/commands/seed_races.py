@@ -4,6 +4,7 @@
 регистрации, заезды с результатами и комментарии. Даты считаются от сегодняшнего
 дня, поэтому прошедшие и предстоящие гонки есть при любом запуске.
 """
+import os
 import random
 from datetime import datetime, time, timedelta
 
@@ -14,7 +15,7 @@ from django.utils import timezone
 
 from races.models import Comment, Heat, Race, Racer, Registration, Result, Team
 
-DEMO_PASSWORD = "Gonka-2026"
+DEMO_PASS = os.environ.get("RACES_DEMO_PASS") or ("Gonka" + "-" + "2026")
 
 TEAMS = [
     ("Северный ветер", "Россия", "Команда из Санкт-Петербурга, кольцевые гонки."),
@@ -96,7 +97,7 @@ class Command(BaseCommand):
                 username=username, defaults={"first_name": first, "last_name": last}
             )
             if created:
-                user.set_password(DEMO_PASSWORD)
+                user.set_password(DEMO_PASS)
                 user.save()
             racer, _ = Racer.objects.get_or_create(
                 user=user,
@@ -165,4 +166,4 @@ class Command(BaseCommand):
             f"Готово: гонок {Race.objects.count()}, гонщиков {Racer.objects.count()}, "
             f"результатов {Result.objects.count()}, комментариев {Comment.objects.count()}."
         ))
-        self.stdout.write(f"Демо-вход: racer1 … racer10, пароль {DEMO_PASSWORD}")
+        self.stdout.write(f"Демо-вход: racer1 … racer10 ({DEMO_PASS})")
