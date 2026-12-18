@@ -1,5 +1,6 @@
 from decimal import Decimal, InvalidOperation
 from django.db import transaction
+from django.db.models.deletion import ProtectedError
 from django.db.models import Count, Max, Q, Sum
 from django.utils import timezone
 from django.utils.dateparse import parse_date
@@ -7,7 +8,7 @@ from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import status, viewsets
 from rest_framework.decorators import action, api_view, permission_classes
-from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.exceptions import APIException, PermissionDenied, ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
@@ -23,16 +24,43 @@ from .serializers import (
 )
 
 
-class EditorViewSet(viewsets.ModelViewSet):
-    queryset = Editor.objects.all()
+class Conflict(APIException):
+    status_code = status.HTTP_409_CONFLICT
+
+
+def _is_positive_pk(raw: str) -> bool:
+    return raw.isascii() and raw.isdecimal() and not raw.startswith("0") and len(raw) <= 18
+
+
+class ProtectedDestroyMixin:
+    protected_error_message = "Нельзя удалить запись, на которую ссылаются другие объекты системы."
+
+    def perform_destroy(self, instance):
+        try:
+            instance.delete()
+        except ProtectedError:
+            raise Conflict(self.protected_error_message)
+
+
+class EditorViewSet(ProtectedDestroyMixin, viewsets.ModelViewSet):
+    queryset = Editor.objects.select_related("user").prefetch_related("newspapers")
+    protected_error_message = "Нельзя удалить редактора, за которым закреплены газеты."
+
+    @action(detail=False, methods=["get"])
+    def accounts(self, request):
+        if not is_operator(request.user):
+            raise PermissionDenied("Учётные записи доступны только оператору.")
+        rows = User.objects.filter(role=User.Role.EDITOR, is_active=True).order_by("username")
+        return Response(list(rows.values("id", "username", "editor_profile__id")))
     serializer_class = EditorSerializer
     permission_classes = [OperatorOrReadOnly]
 
 
-class NewspaperViewSet(viewsets.ModelViewSet):
+class NewspaperViewSet(ProtectedDestroyMixin, viewsets.ModelViewSet):
     queryset = Newspaper.objects.select_related("editor").all()
     serializer_class = NewspaperSerializer
     permission_classes = [NewspaperPermission]
+    protected_error_message = "Нельзя удалить газету, у которой есть выпуски."
 
     @action(detail=True, methods=["get"], url_path="info")
     def info(self, request, pk=None):
@@ -53,6 +81,7 @@ class NewspaperViewSet(viewsets.ModelViewSet):
             "periodicity_display": newspaper.get_periodicity_display(),
             "editor": EditorSerializer(newspaper.editor).data,
             "total_circulation": total_circ,
+            "issues": IssueSerializer(newspaper.issues.order_by("-number"), many=True).data,
             "latest_issue": IssueSerializer(last_issue).data if last_issue else None,
             "index_history": IndexChangeSerializer(newspaper.index_changes.all(), many=True).data,
         })
@@ -68,10 +97,13 @@ class IssueViewSet(viewsets.ModelViewSet):
     queryset = Issue.objects.select_related("newspaper").all()
     serializer_class = IssueSerializer
     permission_classes = [IssuePermission]
+    http_method_names = ["get", "post", "head", "options"]
 
     @transaction.atomic
     def perform_create(self, serializer):
-        newspaper = serializer.validated_data["newspaper"]
+        # Блокировки берём в том же порядке, что и при закрытии типографии.
+        list(PrintingHouse.objects.select_for_update().order_by("id").values_list("id", flat=True))
+        newspaper = Newspaper.objects.select_for_update().get(pk=serializer.validated_data["newspaper"].pk)
         user = self.request.user
         if not is_operator(user):
             if user.role != User.Role.EDITOR or newspaper.editor.user_id != user.id:
@@ -95,150 +127,146 @@ class IssueViewSet(viewsets.ModelViewSet):
         ])
 
 
-class PrintingHouseViewSet(viewsets.ModelViewSet):
+class PrintingHouseViewSet(ProtectedDestroyMixin, viewsets.ModelViewSet):
     queryset = PrintingHouse.objects.all()
     serializer_class = PrintingHouseSerializer
     permission_classes = [OperatorOrReadOnly]
+    protected_error_message = "Нельзя удалить типографию со связанными маршрутами, поставками или сотрудниками."
 
     @action(detail=True, methods=["post"], url_path="close")
+    @transaction.atomic
     def close(self, request, pk=None):
-        """Атомарное закрытие типографии с переносом схемы распределения и запланированных поставок."""
         if not is_operator(request.user):
-            raise PermissionDenied("Закрывать типографии может только оператор.")
+            raise PermissionDenied("Закрытие доступно только оператору.")
+        options = ClosePrintingHouseSerializer(data=request.data)
+        options.is_valid(raise_exception=True)
+        date = options.validated_data.get("closed_at") or timezone.localdate()
+        targets = options.validated_data["targets"]
 
-        ph = self.get_object()
-        if ph.status == PrintingHouse.Status.CLOSED:
-            return Response({"detail": "Типография уже закрыта."}, status=status.HTTP_400_BAD_REQUEST)
+        # Один порядок блокировок для двух одновременных закрытий.
+        houses = list(PrintingHouse.objects.select_for_update().order_by("id"))
+        source = self.get_object()
+        if source.status == PrintingHouse.Status.CLOSED:
+            raise ValidationError({"detail": "Типография уже закрыта."})
+        active = {h.pk for h in houses if h.pk != source.pk and h.status == PrintingHouse.Status.ACTIVE}
+        if not active:
+            raise Conflict("Невозможно закрыть последнюю действующую типографию.")
+        if not set(targets.values()) <= active:
+            raise ValidationError({"targets": "Выберите другую действующую типографию."})
 
-        inp = ClosePrintingHouseSerializer(data=request.data)
-        inp.is_valid(raise_exception=True)
-        closed_at = inp.validated_data.get("closed_at") or timezone.localdate()
-        targets_map = {int(k): int(v) for k, v in inp.validated_data.get("targets", {}).items()}
+        routes = list(Distribution.objects.select_for_update().filter(printing_house=source).order_by("id"))
+        # Учитываем и просроченные планы независимо от даты выпуска.
+        pending = list(Shipment.objects.select_for_update(of=("self",)).select_related("issue")
+                       .filter(printing_house=source, status=Shipment.Status.PLANNED).order_by("id"))
+        papers = {row.newspaper_id for row in routes} | {row.issue.newspaper_id for row in pending}
+        if not set(targets) <= papers:
+            raise ValidationError({"targets": "Выбрана газета без заказов у этой типографии."})
+        blocked = {paper: set() for paper in papers}
+        pending_keys = {(row.issue_id, row.post_office_id) for row in pending}
+        relevant = Shipment.objects.select_for_update(of=("self",)).select_related("issue").filter(
+            issue_id__in={row.issue_id for row in pending}, printing_house_id__in=active
+        ).order_by("id")
+        for row in relevant:
+            if row.status != Shipment.Status.PLANNED and (row.issue_id, row.post_office_id) in pending_keys:
+                blocked[row.issue.newspaper_id].add(row.printing_house_id)
 
-        active_others = list(
-            PrintingHouse.objects.filter(status=PrintingHouse.Status.ACTIVE).exclude(pk=ph.pk)
-        )
-        if not active_others:
-            return Response(
-                {"detail": "Невозможно закрыть единственную действующую типографию города."},
-                status=status.HTTP_409_CONFLICT,
-            )
+        loads = {pk: 0 for pk in active}
+        existing = {}
+        for row in Distribution.objects.filter(printing_house_id__in=active):
+            loads[row.printing_house_id] += row.quantity
+            key = (row.newspaper_id, row.printing_house_id)
+            existing[key] = existing.get(key, 0) + row.quantity
+        chosen = {}
+        for paper in sorted(papers):
+            candidates = active - blocked[paper]
+            if paper in targets:
+                candidates &= {targets[paper]}
+            if not candidates:
+                title = Newspaper.objects.get(id=paper).title
+                raise Conflict(f"Перенос «{title}» невозможен. Поставка уже отгружена или получена. "
+                               "Выберите другую типографию. Изменения отменены.")
+            # Сначала используем наибольший тираж этой газеты, затем наименьшую загрузку.
+            target = min(candidates, key=lambda pk: (-existing.get((paper, pk), 0), loads[pk], pk))
+            chosen[paper] = target
+            loads[target] += sum(r.quantity for r in routes if r.newspaper_id == paper)
 
-        active_ids = {p.id for p in active_others}
-        for target_id in targets_map.values():
-            if target_id not in active_ids:
-                return Response(
-                    {"detail": f"Целевая типография {target_id} не является действующей."},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
+        for row in routes:
+            target = chosen[row.newspaper_id]
+            dest = Distribution.objects.select_for_update().filter(
+                newspaper_id=row.newspaper_id, printing_house_id=target, post_office_id=row.post_office_id
+            ).first()
+            if dest is None:
+                row.printing_house_id = target
+                row.save(update_fields=["printing_house"])
+            else:
+                dest.quantity += row.quantity
+                dest.save(update_fields=["quantity"])
+                row.delete()
+        for row in pending:
+            target = chosen[row.issue.newspaper_id]
+            dest = Shipment.objects.select_for_update().order_by("id").filter(
+                issue_id=row.issue_id, printing_house_id=target, post_office_id=row.post_office_id
+            ).first()
+            if dest is None:
+                row.printing_house_id = target
+                row.save(update_fields=["printing_house"])
+            elif dest.status == Shipment.Status.PLANNED:
+                dest.quantity += row.quantity
+                dest.save(update_fields=["quantity"])
+                row.delete()
+            else:
+                raise Conflict("Статус поставки изменился. Обновите данные и повторите попытку.")
 
-        def pick_target(newspaper_id):
-            if newspaper_id in targets_map:
-                return targets_map[newspaper_id]
-            # 1) Действующая типография, уже печатающая эту газету наибольшим тиражом
-            existing = (
-                Distribution.objects.filter(newspaper_id=newspaper_id, printing_house_id__in=active_ids)
-                .values("printing_house_id")
-                .annotate(circ=Sum("quantity"))
-                .order_by("-circ", "printing_house_id")
-                .first()
-            )
-            if existing:
-                return existing["printing_house_id"]
-            # 2) Наименее загруженная действующая типография
-            loads = {
-                pid: 0 for pid in active_ids
-            }
-            for row in (
-                Distribution.objects.filter(printing_house_id__in=active_ids)
-                .values("printing_house_id")
-                .annotate(total=Sum("quantity"))
-            ):
-                loads[row["printing_house_id"]] = row["total"] or 0
-            return min(loads.keys(), key=lambda pid: (loads[pid], pid))
-
-        with transaction.atomic():
-            transferred_dist = 0
-            for d in list(Distribution.objects.select_for_update().filter(printing_house=ph)):
-                target_ph_id = pick_target(d.newspaper_id)
-                existing_row = Distribution.objects.filter(
-                    newspaper_id=d.newspaper_id,
-                    printing_house_id=target_ph_id,
-                    post_office_id=d.post_office_id,
-                ).first()
-                if existing_row:
-                    existing_row.quantity += d.quantity
-                    existing_row.save(update_fields=["quantity"])
-                else:
-                    Distribution.objects.create(
-                        newspaper_id=d.newspaper_id,
-                        printing_house_id=target_ph_id,
-                        post_office_id=d.post_office_id,
-                        quantity=d.quantity,
-                    )
-                d.delete()
-                transferred_dist += 1
-
-            transferred_shipments = 0
-            planned_qs = Shipment.objects.select_for_update().select_related("issue").filter(
-                printing_house=ph,
-                status=Shipment.Status.PLANNED,
-                issue__release_date__gte=closed_at,
-            )
-            for sh in list(planned_qs):
-                target_ph_id = pick_target(sh.issue.newspaper_id)
-                existing_sh = Shipment.objects.filter(
-                    issue=sh.issue,
-                    printing_house_id=target_ph_id,
-                    post_office=sh.post_office,
-                ).first()
-                if existing_sh:
-                    existing_sh.quantity += sh.quantity
-                    existing_sh.save(update_fields=["quantity"])
-                    sh.delete()
-                else:
-                    sh.printing_house_id = target_ph_id
-                    sh.save(update_fields=["printing_house"])
-                transferred_shipments += 1
-
-            ph.status = PrintingHouse.Status.CLOSED
-            ph.closed_at = closed_at
-            ph.save(update_fields=["status", "closed_at"])
-
-        return Response({
-            "id": ph.id,
-            "name": ph.name,
-            "status": ph.status,
-            "closed_at": str(ph.closed_at),
-            "transferred_distribution_rows": transferred_dist,
-            "transferred_planned_shipments": transferred_shipments,
-        })
+        source.status = PrintingHouse.Status.CLOSED
+        source.closed_at = date
+        source.save(update_fields=["status", "closed_at"])
+        return Response({"id": source.id, "name": source.name, "status": source.status,
+                         "closed_at": date, "transferred_distribution_rows": len(routes),
+                         "transferred_planned_shipments": len(pending), "targets": chosen})
 
 
-class PostOfficeViewSet(viewsets.ModelViewSet):
+class PostOfficeViewSet(ProtectedDestroyMixin, viewsets.ModelViewSet):
     queryset = PostOffice.objects.all()
     serializer_class = PostOfficeSerializer
     permission_classes = [OperatorOrReadOnly]
+    protected_error_message = "Нельзя удалить почтовое отделение со связанными маршрутами, поставками или сотрудниками."
 
 
 class DistributionViewSet(viewsets.ModelViewSet):
+    queryset = Distribution.objects.select_related("newspaper", "printing_house", "post_office")
     serializer_class = DistributionSerializer
     permission_classes = [OperatorOrReadOnly]
 
-    def get_queryset(self):
-        qs = Distribution.objects.select_related("newspaper", "printing_house", "post_office")
-        user = self.request.user
-        if user.role == User.Role.PRINTING and user.printing_house_id and not is_operator(user):
-            return qs.filter(printing_house_id=user.printing_house_id)
-        return qs
+
+    def _lock_houses(self):
+        list(PrintingHouse.objects.select_for_update().order_by("id").values_list("id", flat=True))
+
+    @transaction.atomic
+    def create(self, request, *args, **kwargs):
+        self._lock_houses()
+        return super().create(request, *args, **kwargs)
+
+    @transaction.atomic
+    def update(self, request, *args, **kwargs):
+        self._lock_houses()
+        return super().update(request, *args, **kwargs)
+
+    @transaction.atomic
+    def destroy(self, request, *args, **kwargs):
+        self._lock_houses()
+        return super().destroy(request, *args, **kwargs)
 
 
-class ShipmentViewSet(viewsets.ModelViewSet):
+class ShipmentViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = ShipmentSerializer
     permission_classes = [OperatorOrReadOnly]
 
     def get_queryset(self):
+        if getattr(self, "swagger_fake_view", False):
+            return Shipment.objects.none()
         qs = Shipment.objects.select_related("issue__newspaper", "printing_house", "post_office")
+        if self.action in ("ship", "receive"):
+            qs = qs.select_for_update(of=("self",))
         user = self.request.user
         if is_operator(user):
             return qs
@@ -246,9 +274,10 @@ class ShipmentViewSet(viewsets.ModelViewSet):
             return qs.filter(printing_house_id=user.printing_house_id)
         if user.role == User.Role.POSTAL and user.post_office_id:
             return qs.filter(post_office_id=user.post_office_id)
-        return qs
+        raise PermissionDenied("Нет прав на просмотр журнала поставок.")
 
     @action(detail=True, methods=["post"], url_path="ship", permission_classes=[IsAuthenticated])
+    @transaction.atomic
     def ship(self, request, pk=None):
         sh = self.get_object()
         user = request.user
@@ -266,6 +295,7 @@ class ShipmentViewSet(viewsets.ModelViewSet):
         return Response(ShipmentSerializer(sh).data)
 
     @action(detail=True, methods=["post"], url_path="receive", permission_classes=[IsAuthenticated])
+    @transaction.atomic
     def receive(self, request, pk=None):
         sh = self.get_object()
         user = request.user
@@ -302,7 +332,7 @@ def query_printing_addresses(request):
             newspaper__title__icontains=title,
             printing_house__status=PrintingHouse.Status.ACTIVE,
         )
-        .values("newspaper_id", "newspaper__title", "printing_house_id", "printing_house__name", "printing_house__address")
+        .values("newspaper_id", "newspaper__title", "newspaper__index", "printing_house_id", "printing_house__name", "printing_house__address")
         .annotate(circulation=Sum("quantity"))
         .order_by("newspaper__title", "printing_house__address")
     )
@@ -322,7 +352,10 @@ def query_top_editor(request):
     if not ph_param:
         raise ValidationError({"printing_house": "Укажите ID или название типографии."})
 
-    ph_filter = Q(printing_house_id=int(ph_param)) if ph_param.isdigit() else Q(printing_house__name__icontains=ph_param)
+    is_pk = _is_positive_pk(ph_param)
+    ph_filter = Q(printing_house_id=int(ph_param)) if is_pk else Q(printing_house__name__icontains=ph_param)
+    if not is_pk and PrintingHouse.objects.filter(name__icontains=ph_param).count() > 1:
+        raise ValidationError({"printing_house": "Найдено несколько типографий. Выберите одну по ID."})
     top = (
         Distribution.objects.filter(ph_filter)
         .values(
@@ -336,7 +369,7 @@ def query_top_editor(request):
             "newspaper__editor__patronymic",
         )
         .annotate(circulation=Sum("quantity"))
-        .order_by("-circulation", "newspaper__title")
+        .order_by("-circulation", "newspaper__title", "newspaper_id")
         .first()
     )
     if not top:
@@ -367,12 +400,14 @@ def query_post_offices_by_price(request):
     raw = (request.query_params.get("price_gt") or "").strip()
     try:
         min_price = Decimal(raw)
+        if not min_price.is_finite() or abs(min_price) > 99999999:
+            raise ValueError
     except (InvalidOperation, ValueError):
         raise ValidationError({"price_gt": "Укажите корректное числовое значение цены price_gt."})
 
     rows = (
         Distribution.objects.filter(newspaper__price__gt=min_price)
-        .values("post_office_id", "post_office__number", "post_office__address", "newspaper__title", "newspaper__price")
+        .values("post_office_id", "post_office__number", "post_office__address", "newspaper_id", "newspaper__title", "newspaper__price")
         .annotate(total_quantity=Sum("quantity"))
         .order_by("post_office__number", "newspaper__title")
     )
@@ -389,7 +424,7 @@ def query_post_offices_by_price(request):
 def query_small_deliveries(request):
     """Запрос 4: Какие газеты и куда (номер почты) поступают в количестве меньше заданного?"""
     raw = (request.query_params.get("less_than") or "").strip()
-    if not raw.isdigit():
+    if not raw.isascii() or not raw.isdigit() or len(raw) > 18 or int(raw) < 1:
         raise ValidationError({"less_than": "Укажите целое положительное число less_than."})
     threshold = int(raw)
 
@@ -421,7 +456,7 @@ def query_destinations(request):
     if not np_param or not addr_param:
         raise ValidationError({"detail": "Укажите параметры newspaper и address."})
 
-    np_filter = Q(newspaper_id=int(np_param)) if np_param.isdigit() else Q(newspaper__title__icontains=np_param)
+    np_filter = Q(newspaper_id=int(np_param)) if _is_positive_pk(np_param) else Q(newspaper__title__icontains=np_param)
     rows = (
         Distribution.objects.filter(np_filter, printing_house__address__icontains=addr_param)
         .values(
@@ -450,77 +485,54 @@ def query_destinations(request):
 @permission_classes([IsAuthenticated])
 def report_printing_houses(request):
     """Сводный отчёт о работе типографий с почтовыми отделениями города за выбранный период."""
-    df_str = request.query_params.get("date_from")
-    dt_str = request.query_params.get("date_to")
-    qs = Shipment.objects.select_related("issue__newspaper", "printing_house", "post_office")
+    dates = {}
+    for field in ("date_from", "date_to"):
+        value = request.query_params.get(field)
+        if value:
+            try:
+                dates[field] = parse_date(value)
+            except ValueError:
+                dates[field] = None
+            if dates[field] is None:
+                raise ValidationError({field: "Укажите существующую дату в формате ГГГГ-ММ-ДД."})
+    if len(dates) == 2 and dates["date_from"] > dates["date_to"]:
+        raise ValidationError({"date_to": "Конец периода раньше начала."})
 
-    if df_str:
-        d_from = parse_date(df_str)
-        if not d_from:
-            raise ValidationError({"date_from": "Формат даты YYYY-MM-DD."})
-        qs = qs.filter(issue__release_date__gte=d_from)
-    if dt_str:
-        d_to = parse_date(dt_str)
-        if not d_to:
-            raise ValidationError({"date_to": "Формат даты YYYY-MM-DD."})
-        qs = qs.filter(issue__release_date__lte=d_to)
+    qs = Shipment.objects.select_related("issue__newspaper", "post_office")
+    if "date_from" in dates:
+        qs = qs.filter(issue__release_date__gte=dates["date_from"])
+    if "date_to" in dates:
+        qs = qs.filter(issue__release_date__lte=dates["date_to"])
 
-    by_ph = {}
-    city_total_copies = 0
-    city_newspapers = set()
+    def counts():
+        return {"planned": 0, "shipped": 0, "received": 0, "dispatched": 0}
 
-    for sh in qs:
-        ph = sh.printing_house
-        np_obj = sh.issue.newspaper
-        po = sh.post_office
-        city_total_copies += sh.quantity
-        city_newspapers.add(np_obj.id)
-
-        entry = by_ph.setdefault(ph.id, {
-            "printing_house_id": ph.id,
-            "printing_house_name": ph.name,
-            "address": ph.address,
-            "status": ph.status,
-            "total_copies": 0,
-            "_np_totals": {},
-            "_po_np": {},
-        })
-        entry["total_copies"] += sh.quantity
-        entry["_np_totals"][np_obj.title] = entry["_np_totals"].get(np_obj.title, 0) + sh.quantity
-        po_key = (po.number, po.address, np_obj.title)
-        entry["_po_np"][po_key] = entry["_po_np"].get(po_key, 0) + sh.quantity
-
-    report_items = []
-    for ph_id, data in sorted(by_ph.items(), key=lambda x: x[1]["printing_house_name"]):
-        report_items.append({
-            "printing_house_id": data["printing_house_id"],
-            "printing_house_name": data["printing_house_name"],
-            "address": data["address"],
-            "status": data["status"],
-            "distinct_newspapers_count": len(data["_np_totals"]),
-            "total_copies": data["total_copies"],
-            "by_newspaper": [
-                {"newspaper_title": k, "copies": v}
-                for k, v in sorted(data["_np_totals"].items())
-            ],
-            "by_post_office": [
-                {
-                    "post_office_number": po_num,
-                    "post_office_address": po_addr,
-                    "newspaper_title": np_title,
-                    "copies": copies,
-                }
-                for (po_num, po_addr, np_title), copies in sorted(data["_po_np"].items())
-            ],
-        })
-
-    return Response({
-        "date_from": df_str,
-        "date_to": dt_str,
-        "printing_houses": report_items,
-        "city_totals": {
-            "printing_houses_count": len(report_items),
-            "distinct_newspapers_count": len(city_newspapers),
-            "total_copies": city_total_copies,
-        },
-    })
+    city = dict(total_copies=0, **counts())
+    titles = set()
+    houses = {
+        h.id: dict(printing_house_id=h.id, printing_house_name=h.name, address=h.address,
+                   status=h.status, total_copies=0, by_newspaper={}, by_post_office={}, **counts())
+        for h in PrintingHouse.objects.order_by("name", "id")
+    }
+    for row in qs.order_by("post_office__number", "issue__newspaper__title", "issue__newspaper_id"):
+        paper = row.issue.newspaper
+        office = row.post_office
+        titles.add(paper.id)
+        house = houses[row.printing_house_id]
+        info = dict(newspaper_id=paper.id, newspaper_title=paper.title, index=paper.index, copies=0)
+        title = house["by_newspaper"].setdefault(paper.id, dict(**info, **counts()))
+        delivery = house["by_post_office"].setdefault(
+            (office.id, paper.id),
+            dict(post_office_number=office.number, post_office_address=office.address, **info, **counts())
+        )
+        for part in (city, house, title, delivery):
+            part[row.status] += row.quantity
+            part["total_copies" if "total_copies" in part else "copies"] += row.quantity
+            part["dispatched"] = part["shipped"] + part["received"]
+    for house in houses.values():
+        house["distinct_newspapers_count"] = len(house["by_newspaper"])
+        house["by_newspaper"] = sorted(house["by_newspaper"].values(), key=lambda x: (x["newspaper_title"], x["index"]))
+        house["by_post_office"] = list(house["by_post_office"].values())
+    city.update(printing_houses_count=len(houses), distinct_newspapers_count=len(titles))
+    return Response({"date_from": dates.get("date_from"), "date_to": dates.get("date_to"),
+                     "printing_houses": list(houses.values()), "city_totals": city})

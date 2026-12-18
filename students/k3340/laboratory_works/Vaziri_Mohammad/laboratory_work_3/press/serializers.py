@@ -21,18 +21,32 @@ class CustomUserSerializer(UserSerializer):
         model = User
         fields = (
             "id", "username", "email", "first_name", "last_name", "patronymic",
-            "phone", "role", "printing_house", "printing_house_name",
+            "phone", "role", "is_staff", "is_superuser",
+            "printing_house", "printing_house_name",
             "post_office", "post_office_number",
         )
-        read_only_fields = ("role", "printing_house", "post_office")
+        read_only_fields = ("username", "role", "is_staff", "is_superuser", "printing_house", "post_office")
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if instance.is_superuser or instance.is_staff:
+            data["role"] = User.Role.OPERATOR
+        return data
 
 
 class EditorSerializer(serializers.ModelSerializer):
     full_name = serializers.CharField(read_only=True)
+    username = serializers.CharField(source="user.username", read_only=True, default=None)
+    newspapers = serializers.SlugRelatedField(many=True, slug_field="title", read_only=True)
+
+    def validate_user(self, value):
+        if value and (value.role != User.Role.EDITOR or not value.is_active):
+            raise serializers.ValidationError("Выберите активную учётную запись редактора.")
+        return value
 
     class Meta:
         model = Editor
-        fields = ("id", "last_name", "first_name", "patronymic", "full_name", "phone", "user")
+        fields = ("id", "last_name", "first_name", "patronymic", "full_name", "phone", "user", "username", "newspapers")
 
 
 class IndexChangeSerializer(serializers.ModelSerializer):
@@ -44,6 +58,7 @@ class IndexChangeSerializer(serializers.ModelSerializer):
 
 
 class NewspaperSerializer(serializers.ModelSerializer):
+    editor_user_id = serializers.IntegerField(source="editor.user_id", read_only=True)
     editor_name = serializers.CharField(source="editor.full_name", read_only=True)
     total_circulation = serializers.SerializerMethodField()
 
@@ -51,7 +66,7 @@ class NewspaperSerializer(serializers.ModelSerializer):
         model = Newspaper
         fields = (
             "id", "title", "index", "price", "periodicity",
-            "editor", "editor_name", "total_circulation",
+            "editor", "editor_name", "editor_user_id", "total_circulation",
         )
 
     def get_total_circulation(self, obj) -> int:
@@ -101,6 +116,12 @@ class ClosePrintingHouseSerializer(serializers.Serializer):
     )
 
 
+    def validate_targets(self, value):
+        if any(not key.isascii() or not key.isdecimal() or len(key) > 18 or key.startswith("0") for key in value):
+            raise serializers.ValidationError("Ключ должен быть положительным ID газеты.")
+        return {int(key): dest for key, dest in value.items()}
+
+
 class PostOfficeSerializer(serializers.ModelSerializer):
     total_demand = serializers.SerializerMethodField()
 
@@ -133,6 +154,7 @@ class DistributionSerializer(serializers.ModelSerializer):
 
 
 class ShipmentSerializer(serializers.ModelSerializer):
+    newspaper_id = serializers.IntegerField(source="issue.newspaper_id", read_only=True)
     newspaper_title = serializers.CharField(source="issue.newspaper.title", read_only=True)
     issue_number = serializers.IntegerField(source="issue.number", read_only=True)
     release_date = serializers.DateField(source="issue.release_date", read_only=True)
@@ -142,7 +164,7 @@ class ShipmentSerializer(serializers.ModelSerializer):
     class Meta:
         model = Shipment
         fields = (
-            "id", "issue", "newspaper_title", "issue_number", "release_date",
+            "id", "issue", "newspaper_id", "newspaper_title", "issue_number", "release_date",
             "printing_house", "printing_house_name",
             "post_office", "post_office_number",
             "quantity", "status", "shipped_at", "received_at",
