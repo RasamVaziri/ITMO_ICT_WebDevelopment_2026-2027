@@ -14,6 +14,16 @@
         </select>
       </div>
 
+      <div class="form-row">
+        <label class="field" v-for="f in filters" :key="f.key">{{ f.label }}
+          <select v-model="criteria[f.key]">
+            <option value="">Все</option>
+            <option v-for="([id, name]) in choices(f)" :key="id" :value="id">{{ name }}</option>
+          </select>
+        </label>
+        <button class="secondary" @click="clearFilters">Сбросить</button>
+      </div>
+      <p class="muted">Записей по выбранным условиям — {{ filteredShipments.length }}</p>
       <table>
         <thead>
           <tr>
@@ -84,10 +94,24 @@ const STATUS_LABELS = {
   received: 'Получена'
 }
 
-const filteredShipments = computed(() => {
-  if (!statusFilter.value) return shipments.value
-  return shipments.value.filter((s) => s.status === statusFilter.value)
-})
+const filters = [
+  {key: 'newspaper_id', text: 'newspaper_title', label: 'Газета'},
+  {key: 'printing_house', text: 'printing_house_name', label: 'Типография'},
+  {key: 'post_office', text: 'post_office_number', label: 'Номер отделения'}
+]
+const criteria = ref({})
+function clearFilters() {
+  statusFilter.value = ''
+  criteria.value = Object.fromEntries(filters.map(f => [f.key, '']))
+}
+clearFilters()
+function choices(f) {
+  return [...new Map(shipments.value.map(s => [s[f.key], s[f.text]])).entries()]
+}
+const filteredShipments = computed(() => shipments.value.filter(s =>
+  (!statusFilter.value || s.status === statusFilter.value) &&
+  filters.every(f => !criteria.value[f.key] || criteria.value[f.key] === s[f.key])
+))
 
 async function loadShipments() {
   error.value = ''

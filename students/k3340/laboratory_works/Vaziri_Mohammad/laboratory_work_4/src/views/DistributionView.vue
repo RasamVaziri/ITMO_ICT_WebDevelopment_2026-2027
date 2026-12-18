@@ -7,7 +7,7 @@
       <div class="card-header">
         <h2>Почтовые отделения Санкт-Петербурга</h2>
       </div>
-      <form v-if="auth.isOperator" class="form-row" @submit.prevent="createPostOffice">
+      <form v-if="auth.isOperator" class="form-row" id="OfficeForm" @submit.prevent="createPostOffice">
         <div class="field" style="max-width: 160px">
           <label>Номер отделения</label>
           <input v-model.number="poForm.number" type="number" min="1" required placeholder="197022" />
@@ -20,7 +20,8 @@
           <label>Телефон</label>
           <input v-model.trim="poForm.phone" />
         </div>
-        <button type="submit">Добавить отделение</button>
+        <button type="submit">{{ editOfficeId ? 'Сохранить изменения' : 'Добавить отделение' }}</button>
+        <button type="button" class="secondary" v-if="editOfficeId" @click="resetOffice">Отмена</button>
       </form>
 
       <table>
@@ -29,7 +30,7 @@
             <th>№ отделения</th>
             <th>Адрес</th>
             <th>Телефон</th>
-            <th>Суммарная потребность</th>
+            <th>Суммарная потребность</th><th v-if="auth.isOperator">Действия</th>
           </tr>
         </thead>
         <tbody>
@@ -38,6 +39,7 @@
             <td>{{ po.address }}</td>
             <td>{{ po.phone || '—' }}</td>
             <td>{{ po.total_demand }} экз. / выпуск</td>
+            <td v-if="auth.isOperator"><button class="secondary sm" @click="editOffice(po)">Изменить</button></td>
           </tr>
         </tbody>
       </table>
@@ -48,7 +50,7 @@
         <h2>Схема распределения тиражей по отделениям</h2>
       </div>
 
-      <form v-if="auth.isOperator" class="form-row" @submit.prevent="createDistribution">
+      <form v-if="auth.isOperator" class="form-row" id="RouteForm" @submit.prevent="createDistribution">
         <div class="field">
           <label>Газета</label>
           <select v-model.number="distForm.newspaper" required>
@@ -74,7 +76,8 @@
           <label>Количество (экз.)</label>
           <input v-model.number="distForm.quantity" type="number" min="1" required />
         </div>
-        <button type="submit">Добавить строку</button>
+        <button type="submit">{{ editRouteId ? 'Сохранить изменения' : 'Добавить строку' }}</button>
+        <button type="button" class="secondary" v-if="editRouteId" @click="resetRoute">Отмена</button>
       </form>
 
       <table>
@@ -94,6 +97,7 @@
             <td>№ {{ d.post_office_number }}</td>
             <td><strong>{{ d.quantity }} экз.</strong></td>
             <td v-if="auth.isOperator">
+              <button class="secondary sm" @click="editRoute(d)">Изменить</button>
               <button class="danger sm" @click="removeDistribution(d.id)">Удалить</button>
             </td>
           </tr>
@@ -117,7 +121,27 @@ const printingHouses = ref([])
 const error = ref('')
 const notice = ref('')
 
+const editOfficeId = ref(null)
+function editOffice(row) {
+  editOfficeId.value = row.id
+  Object.assign(poForm, { number: row.number, address: row.address, phone: row.phone })
+  document.getElementById('OfficeForm')?.scrollIntoView({block: 'center'})
+}
+function resetOffice() {
+  editOfficeId.value = null
+  Object.assign(poForm, {number: '', address: '', phone: ''})
+}
 const poForm = reactive({ number: '', address: '', phone: '' })
+const editRouteId = ref(null)
+function editRoute(row) {
+  editRouteId.value = row.id
+  Object.assign(distForm, { newspaper: row.newspaper, printing_house: row.printing_house, post_office: row.post_office, quantity: row.quantity })
+  document.getElementById('RouteForm')?.scrollIntoView({block: 'center'})
+}
+function resetRoute() {
+  editRouteId.value = null
+  Object.assign(distForm, {newspaper: '', printing_house: '', post_office: '', quantity: 150})
+}
 const distForm = reactive({ newspaper: '', printing_house: '', post_office: '', quantity: 150 })
 
 const activePrintingHouses = computed(() =>
@@ -145,11 +169,10 @@ async function loadAll() {
 async function createPostOffice() {
   error.value = ''
   try {
-    await http.post('/api/post-offices/', { ...poForm })
-    poForm.number = ''
-    poForm.address = ''
-    poForm.phone = ''
-    notice.value = 'Почтовое отделение зарегистрировано.'
+    if (editOfficeId.value) await http.patch('/api/post-offices/' + editOfficeId.value + '/', { ...poForm })
+    else await http.post('/api/post-offices/', { ...poForm })
+    notice.value = editOfficeId.value ? 'Изменения сохранены.' : 'Отделение добавлено.'
+    resetOffice()
     await loadAll()
   } catch (err) {
     error.value = formatApiError(err)
@@ -159,8 +182,10 @@ async function createPostOffice() {
 async function createDistribution() {
   error.value = ''
   try {
-    await http.post('/api/distribution/', { ...distForm })
-    notice.value = 'Строка схемы распределения добавлена.'
+    if (editRouteId.value) await http.patch('/api/distribution/' + editRouteId.value + '/', { ...distForm })
+    else await http.post('/api/distribution/', { ...distForm })
+    notice.value = editRouteId.value ? 'Изменения сохранены.' : 'Маршрут добавлен.'
+    resetRoute()
     await loadAll()
   } catch (err) {
     error.value = formatApiError(err)
@@ -168,6 +193,8 @@ async function createDistribution() {
 }
 
 async function removeDistribution(id) {
+  if (!window.confirm('Удалить строку распределения?')) return
+  if (editRouteId.value === id) resetRoute()
   error.value = ''
   try {
     await http.delete(`/api/distribution/${id}/`)

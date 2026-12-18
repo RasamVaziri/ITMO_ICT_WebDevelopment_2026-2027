@@ -11,17 +11,26 @@ const ROLE_LABELS = {
 
 export const useAuthStore = defineStore('auth', {
   state: () => ({
+    checked: false,
     token: localStorage.getItem('press_token') || '',
     user: JSON.parse(localStorage.getItem('press_user') || 'null')
   }),
   getters: {
     isAuthenticated: (state) => Boolean(state.token),
-    role: (state) => state.user?.role || 'viewer',
-    isOperator: (state) => state.user?.role === 'operator',
+    isOperator: (state) => Boolean(state.user && (state.user.role === 'operator' || state.user.is_staff || state.user.is_superuser)),
+    role() {
+      return this.isOperator ? 'operator' : (this.user?.role || 'viewer')
+    },
+    canSeeShipments() {
+      return this.isOperator || (this.isPrinting && !!this.user?.printing_house) ||
+        (this.isPostal && !!this.user?.post_office)
+    },
     isEditor: (state) => state.user?.role === 'editor',
     isPrinting: (state) => state.user?.role === 'printing',
     isPostal: (state) => state.user?.role === 'postal',
-    roleLabel: (state) => ROLE_LABELS[state.user?.role] || 'Пользователь'
+    roleLabel() {
+      return ROLE_LABELS[this.role] || 'Пользователь'
+    }
   },
   actions: {
     async login(username, password) {
@@ -37,6 +46,7 @@ export const useAuthStore = defineStore('auth', {
     async fetchMe() {
       if (!this.token) return null
       const { data } = await http.get('/auth/users/me/')
+      this.checked = true
       this.user = data
       localStorage.setItem('press_user', JSON.stringify(data))
       return data
@@ -50,6 +60,7 @@ export const useAuthStore = defineStore('auth', {
         // Игнорируем ошибку, если токен уже отозван
       } finally {
         this.token = ''
+        this.checked = false
         this.user = null
         localStorage.removeItem('press_token')
         localStorage.removeItem('press_user')

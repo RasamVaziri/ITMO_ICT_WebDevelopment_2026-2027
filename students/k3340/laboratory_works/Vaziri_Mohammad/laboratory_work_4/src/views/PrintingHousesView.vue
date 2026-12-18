@@ -8,11 +8,12 @@
         <h2>Типографии города и перераспределение при закрытии</h2>
       </div>
 
-      <form v-if="auth.isOperator" class="form-row" @submit.prevent="createPrintingHouse">
+      <form v-if="auth.isOperator" class="form-row" id="HouseForm" @submit.prevent="createPrintingHouse">
         <div class="field"><label>Название типографии</label><input v-model.trim="form.name" required /></div>
         <div class="field"><label>Адрес</label><input v-model.trim="form.address" required /></div>
         <div class="field"><label>Телефон</label><input v-model.trim="form.phone" /></div>
-        <button type="submit">Открыть типографию</button>
+        <button type="submit">{{ editHouseId ? 'Сохранить изменения' : 'Открыть типографию' }}</button>
+        <button type="button" class="secondary" v-if="editHouseId" @click="resetHouse">Отмена</button>
       </form>
 
       <table>
@@ -38,6 +39,7 @@
             </td>
             <td>{{ ph.active_circulation }} экз.</td>
             <td v-if="auth.isOperator">
+              <button class="secondary sm" @click="editHouse(ph)">Изменить</button>
               <button
                 v-if="ph.status === 'active'"
                 class="danger sm"
@@ -59,8 +61,7 @@
           <button class="secondary sm" @click="closeTarget = null">Отмена</button>
         </div>
         <p class="muted">
-          Все строки схемы распределения и запланированные поставки с датой выпуска не ранее даты закрытия
-          атомарно переносятся в действующие типографии без потери потребностей почтовых отделений.
+          Переносим все маршруты и неотправленные заказы, включая просроченные. Отгруженные и полученные поставки не изменяются.
         </p>
         <form @submit.prevent="confirmClose">
           <div class="field" style="margin-bottom: 0.9rem">
@@ -81,7 +82,9 @@
               </div>
             </div>
           </div>
-          <button type="submit" class="danger">Подтвердить закрытие типографии</button>
+          <p v-if="error" class="alert alert-error">{{ error }}</p>
+          <p v-if="!otherActiveHouses.length" class="alert alert-error">Нельзя закрыть последнюю типографию.</p>
+          <button :disabled="!otherActiveHouses.length" type="submit" class="danger">Подтвердить закрытие типографии</button>
         </form>
       </div>
     </div>
@@ -99,6 +102,16 @@ const distributions = ref([])
 const error = ref('')
 const notice = ref('')
 
+const editHouseId = ref(null)
+function editHouse(row) {
+  editHouseId.value = row.id
+  Object.assign(form, { name: row.name, address: row.address, phone: row.phone })
+  document.getElementById('HouseForm')?.scrollIntoView({block: 'center'})
+}
+function resetHouse() {
+  editHouseId.value = null
+  Object.assign(form, {name: '', address: '', phone: ''})
+}
 const form = reactive({ name: '', address: '', phone: '' })
 const closeTarget = ref(null)
 const closeDate = ref(new Date().toISOString().slice(0, 10))
@@ -127,7 +140,8 @@ async function loadAll() {
       http.get('/api/distribution/')
     ])
     printingHouses.value = phRes.data
-    distributions.value = distRes.data
+    const plans = auth.isOperator ? (await http.get('/api/shipments/')).data.filter(s => s.status === 'planned') : []
+    distributions.value = [...distRes.data, ...plans.map(s => ({ ...s, newspaper: s.newspaper_id }))]
   } catch (err) {
     error.value = formatApiError(err)
   }
@@ -137,11 +151,10 @@ async function createPrintingHouse() {
   error.value = ''
   notice.value = ''
   try {
-    await http.post('/api/printing-houses/', { ...form })
-    form.name = ''
-    form.address = ''
-    form.phone = ''
-    notice.value = 'Новая типография добавлена.'
+    if (editHouseId.value) await http.patch('/api/printing-houses/' + editHouseId.value + '/', { ...form })
+    else await http.post('/api/printing-houses/', { ...form })
+    notice.value = editHouseId.value ? 'Изменения сохранены.' : 'Типография добавлена.'
+    resetHouse()
     await loadAll()
   } catch (err) {
     error.value = formatApiError(err)
@@ -149,8 +162,10 @@ async function createPrintingHouse() {
 }
 
 function openCloseModal(ph) {
+  error.value = ''
   closeTarget.value = ph
   Object.keys(targetMap).forEach((k) => delete targetMap[k])
+  affectedNewspapers.value.forEach(p => { targetMap[p.id] = '' })
 }
 
 async function confirmClose() {

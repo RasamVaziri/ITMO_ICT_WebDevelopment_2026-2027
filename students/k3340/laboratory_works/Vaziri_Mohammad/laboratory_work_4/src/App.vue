@@ -1,13 +1,14 @@
 <template>
   <div>
     <header class="topbar">
-      <div class="brand">Пресса СПб · Распределение газет (Вар. 6)</div>
+      <div class="brand">Пресса СПб</div>
       <nav v-if="auth.isAuthenticated" class="nav-links">
         <RouterLink to="/newspapers">Газеты и выпуски</RouterLink>
         <RouterLink to="/printing-houses">Типографии</RouterLink>
         <RouterLink to="/distribution">Почта и распределение</RouterLink>
-        <RouterLink to="/shipments">Поставки</RouterLink>
+        <RouterLink v-if="auth.canSeeShipments" to="/shipments">Поставки</RouterLink>
         <RouterLink to="/analytics">Запросы и отчёт</RouterLink>
+        <RouterLink to="/profile">Профиль</RouterLink>
       </nav>
       <div class="user-box">
         <template v-if="auth.isAuthenticated">

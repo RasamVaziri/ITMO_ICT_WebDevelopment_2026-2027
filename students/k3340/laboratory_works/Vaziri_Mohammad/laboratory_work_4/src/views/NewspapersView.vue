@@ -1,6 +1,6 @@
 <template>
   <div>
-    <div v-if="error" class="alert alert-error">{{ error }}</div>
+    <div v-if="error && !editTarget && !issueTarget" class="alert alert-error">{{ error }}</div>
     <div v-if="notice" class="alert alert-ok">{{ notice }}</div>
 
     <div class="card">
@@ -63,14 +63,14 @@
             <td class="actions-cell">
               <button class="secondary sm" @click="openInfo(np.id)">Справка / Индекс</button>
               <button
-                v-if="auth.isOperator || auth.isEditor"
+                v-if="canEdit(np)"
                 class="secondary sm"
                 @click="openEdit(np)"
               >
-                Изменить цену/индекс
+                {{ auth.isOperator ? 'Изменить газету' : 'Цена и индекс' }}
               </button>
               <button
-                v-if="auth.isOperator || auth.isEditor"
+                v-if="canEdit(np)"
                 class="success sm"
                 @click="openIssueModal(np)"
               >
@@ -89,24 +89,34 @@
       <div class="card-header">
         <h3>Редакторы изданий</h3>
       </div>
-      <form v-if="auth.isOperator" class="form-row" @submit.prevent="createEditor">
+      <form v-if="auth.isOperator" class="form-row" id="EditorForm" @submit.prevent="createEditor">
         <div class="field"><label>Фамилия</label><input v-model.trim="newEd.last_name" required /></div>
         <div class="field"><label>Имя</label><input v-model.trim="newEd.first_name" required /></div>
         <div class="field"><label>Отчество</label><input v-model.trim="newEd.patronymic" /></div>
         <div class="field"><label>Телефон</label><input v-model.trim="newEd.phone" /></div>
-        <button type="submit">Добавить редактора</button>
+        <label class="field">Учётная запись
+          <select v-model="newEd.user">
+            <option :value="null">Без учётной записи</option>
+            <option v-for="u in accounts" :key="u.id" :value="u.id"
+              :disabled="!!u.editor_profile__id && u.editor_profile__id !== editEditorId">{{ u.username }}</option>
+          </select>
+        </label>
+        <button type="submit">{{ editEditorId ? 'Сохранить изменения' : 'Добавить редактора' }}</button>
+        <button type="button" class="secondary" v-if="editEditorId" @click="resetEditor">Отмена</button>
       </form>
       <table>
         <thead>
           <tr>
             <th>ФИО редактора</th>
-            <th>Телефон</th>
+            <th>Телефон</th><th>Учётная запись</th><th>Газеты</th><th v-if="auth.isOperator">Действия</th>
           </tr>
         </thead>
         <tbody>
           <tr v-for="ed in editors" :key="ed.id">
             <td>{{ ed.full_name }}</td>
             <td>{{ ed.phone || '—' }}</td>
+            <td>{{ ed.username || '—' }}</td><td>{{ ed.newspapers.join(', ') || '—' }}</td>
+            <td v-if="auth.isOperator"><button class="secondary sm" @click="editEditor(ed)">Изменить</button></td>
           </tr>
         </tbody>
       </table>
@@ -126,10 +136,14 @@
           <strong>Тираж:</strong> {{ infoData.total_circulation }} экз.
         </p>
         <p><strong>Главный редактор:</strong> {{ infoData.editor?.full_name }}</p>
-        <p v-if="infoData.latest_issue">
-          <strong>Последний выпуск:</strong> № {{ infoData.latest_issue.number }} от
-          {{ infoData.latest_issue.release_date }} (цена выпуска {{ infoData.latest_issue.price }} ₽)
-        </p>
+        <h4>Выпуски</h4>
+        <table v-if="infoData.issues.length">
+          <thead><tr><th>Номер</th><th>Дата выхода</th><th>Цена при выпуске</th></tr></thead>
+          <tbody><tr v-for="issue in infoData.issues" :key="issue.id">
+            <td>{{ issue.number }}</td><td>{{ issue.release_date }}</td><td>{{ issue.price }} ₽</td>
+          </tr></tbody>
+        </table>
+        <p v-else class="muted">Выпусков пока нет.</p>
         <h4>Журнал смены индексов издания</h4>
         <table v-if="infoData.index_history?.length">
           <thead>
@@ -159,6 +173,16 @@
           <button class="secondary sm" @click="editTarget = null">Отмена</button>
         </div>
         <form @submit.prevent="saveEdit">
+          <p v-if="error" class="alert alert-error">{{ error }}</p>
+          <div class="form-row" v-if="auth.isOperator">
+            <label class="field">Название<input v-model.trim="editForm.title" required></label>
+            <label class="field">Периодичность<select v-model="editForm.periodicity">
+              <option v-for="(name, key) in PERIOD_LABELS" :value="key" :key="key">{{ name }}</option>
+            </select></label>
+            <label class="field">Редактор<select v-model.number="editForm.editor">
+              <option v-for="ed in editors" :key="ed.id" :value="ed.id">{{ ed.full_name }}</option>
+            </select></label>
+          </div>
           <div class="form-row">
             <div class="field">
               <label>Новый индекс (смена автоматически пишется в журнал)</label>
@@ -186,6 +210,7 @@
           ({{ issueTarget.price }} ₽) и сформирует плановые поставки по действующей схеме распределения.
         </p>
         <form @submit.prevent="submitIssue">
+          <p v-if="error" class="alert alert-error">{{ error }}</p>
           <div class="field" style="margin-bottom: 1rem">
             <label>Дата выхода выпуска</label>
             <input v-model="issueDate" type="date" required />
@@ -212,6 +237,8 @@ const PERIOD_LABELS = {
 
 const newspapers = ref([])
 const editors = ref([])
+const accounts = ref([])
+const canEdit = np => auth.isOperator || (auth.isEditor && np.editor_user_id === auth.user.id)
 const search = ref('')
 const error = ref('')
 const notice = ref('')
@@ -230,7 +257,18 @@ const newNp = reactive({
   editor: ''
 })
 
+const editEditorId = ref(null)
+function editEditor(row) {
+  editEditorId.value = row.id
+  Object.assign(newEd, { last_name: row.last_name, first_name: row.first_name, patronymic: row.patronymic, phone: row.phone, user: row.user })
+  document.getElementById('EditorForm')?.scrollIntoView({block: 'center'})
+}
+function resetEditor() {
+  editEditorId.value = null
+  Object.assign(newEd, {last_name: '', first_name: '', patronymic: '', phone: '', user: null})
+}
 const newEd = reactive({
+  user: null,
   last_name: '',
   first_name: '',
   patronymic: '',
@@ -254,6 +292,7 @@ async function loadAll() {
     ])
     newspapers.value = npRes.data
     editors.value = edRes.data
+    if (auth.isOperator) accounts.value = (await http.get('/api/editors/accounts/')).data
   } catch (err) {
     error.value = formatApiError(err)
   }
@@ -274,6 +313,7 @@ async function createNewspaper() {
 }
 
 async function removeNewspaper(id) {
+  if (!window.confirm('Удалить газету вместе с её схемой распределения?')) return
   error.value = ''
   try {
     await http.delete(`/api/newspapers/${id}/`)
@@ -286,11 +326,10 @@ async function removeNewspaper(id) {
 async function createEditor() {
   error.value = ''
   try {
-    await http.post('/api/editors/', { ...newEd })
-    newEd.last_name = ''
-    newEd.first_name = ''
-    newEd.patronymic = ''
-    newEd.phone = ''
+    if (editEditorId.value) await http.patch('/api/editors/' + editEditorId.value + '/', { ...newEd })
+    else await http.post('/api/editors/', { ...newEd })
+    notice.value = editEditorId.value ? 'Изменения сохранены.' : 'Редактор добавлен.'
+    resetEditor()
     await loadAll()
   } catch (err) {
     error.value = formatApiError(err)
@@ -308,7 +347,9 @@ async function openInfo(id) {
 }
 
 function openEdit(np) {
+  error.value = ''
   editTarget.value = np
+  Object.assign(editForm, { title: np.title, periodicity: np.periodicity, editor: np.editor })
   editForm.index = np.index
   editForm.price = np.price
 }
@@ -319,7 +360,8 @@ async function saveEdit() {
   try {
     await http.patch(`/api/newspapers/${editTarget.value.id}/`, {
       index: editForm.index,
-      price: editForm.price
+      price: editForm.price,
+      ...(auth.isOperator ? {title: editForm.title, periodicity: editForm.periodicity, editor: editForm.editor} : {})
     })
     editTarget.value = null
     notice.value = 'Параметры издания обновлены.'
@@ -330,6 +372,7 @@ async function saveEdit() {
 }
 
 function openIssueModal(np) {
+  error.value = ''
   issueTarget.value = np
   issueDate.value = new Date().toISOString().slice(0, 10)
 }

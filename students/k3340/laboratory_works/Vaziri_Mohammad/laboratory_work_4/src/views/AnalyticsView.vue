@@ -1,224 +1,127 @@
 <template>
-  <div>
-    <div v-if="error" class="alert alert-error">{{ error }}</div>
-
-    <!-- Сводный отчёт о работе типографий за период -->
-    <div class="card">
-      <div class="card-header">
-        <h2>Сводный отчёт о работе типографий с почтовыми отделениями</h2>
-      </div>
-      <form class="form-row" @submit.prevent="fetchReport">
-        <div class="field" style="max-width: 200px">
-          <label>Дата с</label>
-          <input v-model="reportParams.date_from" type="date" />
-        </div>
-        <div class="field" style="max-width: 200px">
-          <label>Дата по</label>
-          <input v-model="reportParams.date_to" type="date" />
-        </div>
-        <button type="submit">Сформировать отчёт</button>
-      </form>
-
-      <div v-if="reportData">
-        <div class="grid-3" style="margin-bottom: 1rem">
-          <div class="stat-card">
-            <div class="muted">Типографий в отчёте</div>
-            <div class="stat-value">{{ reportData.city_totals.printing_houses_count }}</div>
-          </div>
-          <div class="stat-card">
-            <div class="muted">Наименований газет</div>
-            <div class="stat-value">{{ reportData.city_totals.distinct_newspapers_count }}</div>
-          </div>
-          <div class="stat-card">
-            <div class="muted">Общий объём по городу</div>
-            <div class="stat-value">{{ reportData.city_totals.total_copies }} экз.</div>
-          </div>
-        </div>
-
-        <div v-for="ph in reportData.printing_houses" :key="ph.printing_house_id" class="stat-card" style="margin-bottom: 0.85rem">
-          <h3 style="margin-top:0">
-            {{ ph.printing_house_name }} ({{ ph.address }}) — всего {{ ph.total_copies }} экз., газет: {{ ph.distinct_newspapers_count }}
-          </h3>
-          <table>
-            <thead>
-              <tr>
-                <th>Почтовое отделение</th>
-                <th>Адрес отделения</th>
-                <th>Газета</th>
-                <th>Количество экз.</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="(row, idx) in ph.by_post_office" :key="idx">
-                <td>№ {{ row.post_office_number }}</td>
-                <td>{{ row.post_office_address }}</td>
-                <td>{{ row.newspaper_title }}</td>
-                <td><strong>{{ row.copies }}</strong></td>
-              </tr>
-            </tbody>
+  <section class="card tabular">
+    <h2>Отчёт по типографиям</h2>
+    <p class="muted">Период определяется по дате выпуска, включая обе границы. Без дат показано всё время.</p>
+    <form class="form-row" @submit.prevent="loadReport">
+      <label class="field">С <input v-model="range.date_from" type="date"></label>
+      <label class="field">По <input v-model="range.date_to" type="date"></label>
+      <button>Сформировать отчёт</button>
+      <button type="button" class="secondary" @click="allTime">За всё время</button>
+    </form>
+    <p class="alert alert-error" v-if="error">{{ error }}</p>
+    <template v-if="report">
+      <h3>{{ report.date_from || 'Начало учёта' }} — {{ report.date_to || 'Последний выпуск' }}</h3>
+      <p>Типографий — {{ totals.printing_houses_count }} · Изданий — {{ totals.distinct_newspapers_count }} ·
+        Общий тираж — {{ totals.total_copies }} экз.</p>
+      <p>В плане — {{ totals.planned }} · В пути — {{ totals.shipped }} · Получено — {{ totals.received }} ·
+        <strong>Всего отправлено — {{ totals.dispatched }} экз.</strong></p>
+      <p class="muted">Общий тираж включает план. Всего отправлено = в пути + получено.</p>
+      <article v-for="ph in report.printing_houses" :key="ph.printing_house_id" class="stat-card">
+        <h3>{{ ph.printing_house_name }} · {{ ph.total_copies }} экз.</h3>
+        <p>{{ ph.address }} · {{ ph.status === 'closed' ? 'Закрыта' : 'Работает' }} · Изданий — {{ ph.distinct_newspapers_count }}</p>
+        <p v-if="!ph.total_copies" class="muted">За этот период поставок нет.</p>
+        <template v-else>
+          <table v-for="group in groups" :key="group.key">
+            <caption>{{ group.label }}</caption>
+            <thead><tr><th v-if="group.office">Отделение</th><th>Издание</th><th>Всего</th>
+              <th>В плане</th><th>В пути</th><th>Получено</th><th>Отправлено</th></tr></thead>
+            <tbody><tr v-for="row in ph[group.key]" :key="row.newspaper_id + '-' + row.post_office_number">
+              <td v-if="group.office">№ {{ row.post_office_number }} · {{ row.post_office_address }}</td>
+              <td>{{ row.newspaper_title }} ({{ row.index }})</td>
+              <td><strong>{{ row.copies }}</strong></td><td>{{ row.planned }}</td><td>{{ row.shipped }}</td>
+              <td>{{ row.received }}</td><td>{{ row.dispatched }}</td>
+            </tr></tbody>
           </table>
-        </div>
-      </div>
-    </div>
-
-    <!-- 5 регламентированных аналитических запросов варианта 6 -->
-    <div class="card">
-      <h2>Регламентированные аналитические запросы (Вариант 6)</h2>
-
-      <!-- Запрос 1 -->
-      <div class="stat-card" style="margin-bottom: 0.9rem">
-        <strong>1. По каким адресам печатаются газеты данного наименования?</strong>
-        <form class="form-row" style="margin-top:0.5rem" @submit.prevent="runQ1">
-          <div class="field"><input v-model.trim="q1Title" placeholder="Невский вестник" required /></div>
-          <button type="submit" class="secondary">Найти адреса</button>
-        </form>
-        <ul v-if="q1Res.length">
-          <li v-for="(r, i) in q1Res" :key="i">
-            «{{ r.newspaper__title }}» → <strong>{{ r.printing_house__name }}</strong>, {{ r.printing_house__address }} ({{ r.circulation }} экз.)
-          </li>
-        </ul>
-      </div>
-
-      <!-- Запрос 2 -->
-      <div class="stat-card" style="margin-bottom: 0.9rem">
-        <strong>2. Фамилия редактора газеты, которая печатается в указанной типографии самым большим тиражом</strong>
-        <form class="form-row" style="margin-top:0.5rem" @submit.prevent="runQ2">
-          <div class="field"><input v-model.trim="q2Ph" placeholder="Печатный двор Нева" required /></div>
-          <button type="submit" class="secondary">Определить редактора</button>
-        </form>
-        <p v-if="q2Res">
-          Типография «{{ q2Res.printing_house_name }}»: газета <strong>«{{ q2Res.newspaper_title }}»</strong>
-          ({{ q2Res.circulation }} экз.) — главный редактор <strong>{{ q2Res.editor_full_name }}</strong>.
-        </p>
-      </div>
-
-      <!-- Запрос 3 -->
-      <div class="stat-card" style="margin-bottom: 0.9rem">
-        <strong>3. На какие почтовые отделения (адреса) поступает газета с ценой больше указанной?</strong>
-        <form class="form-row" style="margin-top:0.5rem" @submit.prevent="runQ3">
-          <div class="field"><input v-model="q3Price" type="number" step="0.01" placeholder="80" required /></div>
-          <button type="submit" class="secondary">Показать отделения</button>
-        </form>
-        <ul v-if="q3Res.length">
-          <li v-for="(r, i) in q3Res" :key="i">
-            ПО № {{ r.post_office__number }} ({{ r.post_office__address }}) — «{{ r.newspaper__title }}» по {{ r.newspaper__price }} ₽ ({{ r.total_quantity }} экз.)
-          </li>
-        </ul>
-      </div>
-
-      <!-- Запрос 4 -->
-      <div class="stat-card" style="margin-bottom: 0.9rem">
-        <strong>4. Какие газеты и куда (номер почты) поступают в количестве меньше заданного?</strong>
-        <form class="form-row" style="margin-top:0.5rem" @submit.prevent="runQ4">
-          <div class="field"><input v-model.number="q4Limit" type="number" min="1" placeholder="250" required /></div>
-          <button type="submit" class="secondary">Найти малые поставки</button>
-        </form>
-        <ul v-if="q4Res.length">
-          <li v-for="(r, i) in q4Res" :key="i">
-            «{{ r.newspaper__title }}» → ПО № {{ r.post_office__number }} ({{ r.total_quantity }} экз.)
-          </li>
-        </ul>
-      </div>
-
-      <!-- Запрос 5 -->
-      <div class="stat-card">
-        <strong>5. Куда поступает данная газета, печатающаяся по данному адресу?</strong>
-        <form class="form-row" style="margin-top:0.5rem" @submit.prevent="runQ5">
-          <div class="field"><input v-model.trim="q5Np" placeholder="Невский вестник" required /></div>
-          <div class="field"><input v-model.trim="q5Addr" placeholder="Чкаловский" required /></div>
-          <button type="submit" class="secondary">Проверить маршруты</button>
-        </form>
-        <ul v-if="q5Res.length">
-          <li v-for="(r, i) in q5Res" :key="i">
-            ПО № {{ r.post_office__number }} ({{ r.post_office__address }}) — {{ r.quantity }} экз. из «{{ r.printing_house__name }}»
-          </li>
-        </ul>
-      </div>
-    </div>
-  </div>
+        </template>
+      </article>
+    </template>
+  </section>
+  <section class="card">
+    <h2>Аналитические запросы</h2>
+    <article v-for="(q,i) in queries" :key="q.url" class="stat-card">
+      <h3>{{ i + 1 }}. {{ q.title }}</h3>
+      <p class="muted" v-if="i===1">При равенстве тиражей выбирается первое название по алфавиту, затем меньший ID.</p>
+      <form class="form-row" @submit.prevent="run(q)">
+        <label class="field" v-for="field in q.fields" :key="field.key">{{ field.label }}
+          <select v-if="field.choices" v-model="q.params[field.key]" required>
+            <option disabled value="">Выберите из списка</option>
+            <option v-for="o in field.choices" :key="o.id" :value="o.id">{{ o.label }}</option>
+          </select>
+          <input v-else v-model.trim="q.params[field.key]" :type="field.type || 'text'" :step="field.step" :min="field.min" required>
+        </label>
+        <button class="secondary">{{ q.button }}</button>
+      </form>
+      <p v-if="q.error" class="alert alert-error">{{ q.error }}</p>
+      <p v-else-if="q.rows && !q.rows.length" class="muted">По заданным условиям записей нет.</p>
+      <table v-else-if="q.rows">
+        <thead><tr><th v-for="label in q.columns" :key="label">{{ label }}</th></tr></thead>
+        <tbody><tr v-for="(row,n) in q.rows" :key="n">
+          <td v-for="(_,key) in q.columns" :key="key">{{ row[key] }}</td>
+        </tr></tbody>
+      </table>
+    </article>
+  </section>
 </template>
 
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { computed, reactive, ref, onMounted } from 'vue'
 import http, { formatApiError } from '../api/http'
-
+const report = ref(null)
+const totals = computed(() => report.value?.city_totals)
+const range = reactive({date_from:'', date_to:''})
 const error = ref('')
-const reportParams = reactive({ date_from: '2026-11-01', date_to: '2026-12-31' })
-const reportData = ref(null)
-
-const q1Title = ref('Невский вестник')
-const q1Res = ref([])
-const q2Ph = ref('Печатный двор Нева')
-const q2Res = ref(null)
-const q3Price = ref('80')
-const q3Res = ref([])
-const q4Limit = ref(250)
-const q4Res = ref([])
-const q5Np = ref('Невский вестник')
-const q5Addr = ref('Чкаловский')
-const q5Res = ref([])
-
-async function fetchReport() {
+const groups = [
+  {key:'by_newspaper', label:'Тираж по изданиям'},
+  {key:'by_post_office', label:'Поставки по отделениям', office:true}
+]
+const houses = ref([]), papers = ref([])
+const queries = reactive([
+  {title:'Где печатается газета?', url:'printing-addresses', button:'Найти адреса',
+    fields:[{key:'title',label:'Название или часть названия'}], params:{title:''},
+    columns:{newspaper__title:'Газета',newspaper__index:'Индекс',printing_house__name:'Типография',printing_house__address:'Адрес',circulation:'Тираж'}},
+  {title:'Кто редактирует газету с наибольшим тиражом?', url:'top-editor', button:'Определить редактора',
+    fields:[{key:'printing_house',label:'Типография',choices:houses}], params:{printing_house:''},
+    columns:{printing_house_name:'Типография',newspaper_title:'Газета',circulation:'Тираж',editor_last_name:'Фамилия редактора'}},
+  {title:'В какие отделения поступают газеты дороже указанной цены?', url:'post-offices-by-price',button:'Показать отделения',
+    fields:[{key:'price_gt',type:'number',min:0,step:0.01,label:'Текущая цена выше, ₽'}],params:{price_gt:80},
+    columns:{post_office__number:'Отделение',post_office__address:'Адрес',newspaper__title:'Газета',newspaper__price:'Цена, ₽',total_quantity:'Экз.'}},
+  {title:'Какие газеты поступают в отделение в количестве меньше заданного?', url:'small-deliveries',button:'Найти малые поставки',
+    fields:[{key:'less_than',type:'number',min:1,step:1,label:'Меньше, экз.'}],params:{less_than:250},
+    columns:{newspaper__title:'Газета',post_office__number:'Отделение',total_quantity:'Всего из всех типографий'}},
+  {title:'Куда направляется газета, напечатанная по этому адресу?',url:'destinations',button:'Проверить маршруты',
+    fields:[{key:'newspaper',label:'Газета',choices:papers},{key:'address',label:'Адрес типографии или его часть'}],
+    params:{newspaper:'',address:''},
+    columns:{newspaper__title:'Газета',printing_house__address:'Адрес печати',post_office__number:'Отделение',post_office__address:'Адрес доставки',quantity:'Экз.'}}
+])
+async function loadReport() {
+  report.value = null
   error.value = ''
-  try {
-    const { data } = await http.get('/api/reports/printing-houses/', { params: { ...reportParams } })
-    reportData.value = data
-  } catch (err) {
-    error.value = formatApiError(err)
-  }
+  try { report.value = (await http.get('/api/reports/printing-houses/', {params:{...range}})).data }
+  catch (err) { error.value = formatApiError(err) }
 }
-
-async function runQ1() {
-  error.value = ''
-  try {
-    const { data } = await http.get('/api/queries/printing-addresses/', { params: { title: q1Title.value } })
-    q1Res.value = data
-  } catch (err) {
-    error.value = formatApiError(err)
-  }
+function allTime() {
+  range.date_from = range.date_to = ''
+  loadReport()
 }
-
-async function runQ2() {
-  error.value = ''
+async function run(q) {
+  q.rows = null
+  q.error = ''
   try {
-    const { data } = await http.get('/api/queries/top-editor/', { params: { printing_house: q2Ph.value } })
-    q2Res.value = data
-  } catch (err) {
-    error.value = formatApiError(err)
-  }
+    const {data} = await http.get('/api/queries/' + q.url + '/', {params:{...q.params}})
+    q.rows = Array.isArray(data) ? data : [data]
+  } catch (err) { q.error = formatApiError(err) }
 }
-
-async function runQ3() {
-  error.value = ''
+onMounted(async () => {
+  await loadReport()
   try {
-    const { data } = await http.get('/api/queries/post-offices-by-price/', { params: { price_gt: q3Price.value } })
-    q3Res.value = data
-  } catch (err) {
-    error.value = formatApiError(err)
-  }
-}
-
-async function runQ4() {
-  error.value = ''
-  try {
-    const { data } = await http.get('/api/queries/small-deliveries/', { params: { less_than: q4Limit.value } })
-    q4Res.value = data
-  } catch (err) {
-    error.value = formatApiError(err)
-  }
-}
-
-async function runQ5() {
-  error.value = ''
-  try {
-    const { data } = await http.get('/api/queries/destinations/', {
-      params: { newspaper: q5Np.value, address: q5Addr.value }
-    })
-    q5Res.value = data
-  } catch (err) {
-    error.value = formatApiError(err)
-  }
-}
-
-onMounted(fetchReport)
+    houses.value = (await http.get('/api/printing-houses/')).data.map(h => ({id:h.id,label:h.name+' · '+h.address}))
+    papers.value = (await http.get('/api/newspapers/')).data.map(n => ({id:n.id,label:n.title+' · '+n.index}))
+  } catch (err) { error.value = formatApiError(err) }
+})
 </script>
+
+<style scoped>
+.stat-card { margin-bottom: 1rem }
+caption { font-weight: 650; text-align: left; margin: .7rem 0; color: var(--success) }
+h3 { margin: 0 0 .65rem }
+</style>

@@ -288,3 +288,20 @@ th {
   color: var(--muted);
   font-size: 0.86rem;
 }
+
+.card, .stat-card, .modal { overflow-x: auto; }
+.card > form, .modal > form { margin-bottom: 1rem; }
+.field { min-width: 130px; }
+table button { margin: 2px; }
+.tabular { font-variant-numeric: tabular-nums; }
+.modal { max-height: 88vh; overflow-y: auto; }
+button:focus-visible, a:focus-visible { outline: 3px solid #51a2ff; outline-offset: 2px; }
+[role="tablist"] { margin: 1rem 0; }
+@media (max-width: 760px) {
+  .topbar, .card { padding: .9rem; }
+  .nav-links, .user-box { flex-wrap: wrap; gap: .35rem; }
+  .user-box { max-width: 100%; overflow-wrap: anywhere; }
+  .form-row > .field { max-width: none !important; flex: 1 1 100%; }
+  .modal { width: 96vw; }
+  table { min-width: 520px; }
+}
